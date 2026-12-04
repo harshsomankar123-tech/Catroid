@@ -39,8 +39,9 @@ import android.view.MenuItem
 import android.view.View
 import androidx.annotation.PluralsRes
 import androidx.annotation.RequiresApi
-import androidx.core.graphics.drawable.toDrawable
 import androidx.appcompat.app.AlertDialog
+import androidx.core.graphics.drawable.toDrawable
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -54,6 +55,7 @@ import org.catrobat.catroid.common.ProjectData
 import org.catrobat.catroid.common.SharedPreferenceKeys
 import org.catrobat.catroid.content.backwardcompatibility.ProjectMetaDataParser
 import org.catrobat.catroid.exceptions.LoadingProjectException
+import org.catrobat.catroid.io.ProjectDeletionUndo
 import org.catrobat.catroid.io.StorageOperations
 import org.catrobat.catroid.io.XstreamSerializer
 import org.catrobat.catroid.io.asynctask.ProjectCopier
@@ -72,7 +74,6 @@ import org.catrobat.catroid.ui.recyclerview.adapter.RVAdapter
 import org.catrobat.catroid.ui.recyclerview.adapter.multiselection.MultiSelectionManager
 import org.catrobat.catroid.ui.recyclerview.viewholder.CheckableViewHolder
 import org.catrobat.catroid.ui.runtimepermissions.RequiresPermissionTask
-import org.catrobat.catroid.utils.FileMetaDataExtractor
 import org.catrobat.catroid.ui.shortcut.ShortcutHelper
 import org.catrobat.catroid.utils.ToastUtil
 import org.koin.android.ext.android.inject
@@ -92,6 +93,8 @@ class ProjectListFragment(
     private val coroutineScope = CoroutineScope(Dispatchers.IO)
 
     private val projectManager: ProjectManager by inject()
+
+    private val projectDeletionUndo = ProjectDeletionUndo()
 
     private val lock = ReentrantLock()
 
@@ -215,7 +218,7 @@ class ProjectListFragment(
 
     override fun onOptionsItemSelected(item: MenuItem): Boolean {
         when (item.itemId) {
-            R.id.menu_undo -> restoreDeletedProject()
+            R.id.menu_undo -> restoreDeletedProjects()
             R.id.import_project -> showImportChooser()
             R.id.sort_projects -> sortProjects()
             else -> return super.onOptionsItemSelected(item)
@@ -407,145 +410,86 @@ class ProjectListFragment(
     }
 
     override fun deleteItems(selectedItems: MutableList<ProjectData?>?) {
-        setShowProgressBar(true)
         val projectsToDelete = selectedItems.orEmpty().filterNotNull()
         if (projectsToDelete.isEmpty()) {
-            setShowProgressBar(false)
+            finishActionMode()
             return
         }
+        setShowProgressBar(true)
 
-        var deletedItemCount = 0
+        // A new delete action replaces the backups of the previous one.
+        projectDeletionUndo.clear()
+
         val deletedProjectNames = mutableListOf<String>()
         for (item in projectsToDelete) {
-            if (!copyProjectForUndoOption(item)) {
-                ToastUtil.showError(requireContext(), R.string.error_copy_project)
-                continue
-            }
             try {
+                projectDeletionUndo.moveToBackup(
+                    item.directory,
+                    projectManager.getDownloadedProjectFlag(item.name)
+                )
                 projectManager.deleteDownloadedProjectInformation(item.name)
-                StorageOperations.deleteDir(item.directory)
                 items.remove(item)
-                deletedProjectNames.add(item.name)
                 adapter.remove(item)
-                deletedItemCount++
+                deletedProjectNames.add(item.name)
             } catch (e: IOException) {
-                Log.e(TAG, Log.getStackTraceString(e))
-                clearDeletedProjectUndo()
+                // A backup that was already copied is kept, so the project can still be restored.
+                Log.e(TAG, "Cannot delete project ${item.name}.", e)
             }
         }
         if (deletedProjectNames.isNotEmpty()) {
             ShortcutHelper.removeShortcutsForProjects(requireContext(), deletedProjectNames)
-        }
-        if (deletedItemCount > 0) {
             ToastUtil.showSuccess(
                 requireContext(), resources.getQuantityString(
                     R.plurals.deleted_projects,
-                    deletedItemCount,
-                    deletedItemCount
+                    deletedProjectNames.size,
+                    deletedProjectNames.size
                 )
             )
         }
         finishActionMode()
-        showUndo(deletedItemCount > 0 && hasDeletedProjectUndo())
+        showUndo(projectDeletionUndo.hasBackups())
         setAdapterItems(adapter.projectsSorted)
         checkForEmptyList()
     }
 
-    private fun restoreDeletedProject() {
+    private fun restoreDeletedProjects() {
         setShowProgressBar(true)
-        coroutineScope.launch {
-            val restored = restoreDeletedProjectFromUndo()
+        showUndo(false)
+        val existingProjectNames = items.map { it.name }
+        viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+            val restoredProjects = projectDeletionUndo.restoreAll(existingProjectNames)
+            val backupsLeft = projectDeletionUndo.hasBackups()
             withContext(mainDispatcher) {
-                if (restored) {
-                    ToastUtil.showSuccess(requireContext(), R.string.restored_project)
-                    showUndo(false)
-                    getLocalProjectListAsync(object : LoadProjectsListener {
-                        override fun onProjectsLoaded() {
-                            setAdapterItems(adapter.projectsSorted)
-                            setShowProgressBar(false)
-                            checkForEmptyList()
-                        }
-                    })
-                } else {
-                    ToastUtil.showError(requireContext(), R.string.error_load_project)
-                    showUndo(hasDeletedProjectUndo())
-                    setShowProgressBar(false)
+                restoredProjects.forEach {
+                    projectManager.restoreDownloadedProjectInformation(it.name, it.downloadedProjectFlag)
                 }
+                if (restoredProjects.isNotEmpty()) {
+                    ToastUtil.showSuccess(requireContext(), R.string.restored_project)
+                }
+                if (backupsLeft) {
+                    ToastUtil.showError(requireContext(), R.string.error_load_project)
+                }
+                showUndo(backupsLeft)
+                getLocalProjectListAsync(object : LoadProjectsListener {
+                    override fun onProjectsLoaded() {
+                        if (!isAdded) {
+                            return
+                        }
+                        setAdapterItems(adapter.projectsSorted)
+                        setShowProgressBar(false)
+                        checkForEmptyList()
+                    }
+                })
             }
-        }
-    }
-
-    private fun restoreDeletedProjectFromUndo(): Boolean {
-        val backupProjectDir = deletedProjectBackupDirectory
-        val backupCodeFile = File(backupProjectDir, Constants.CODE_XML_FILE_NAME)
-        if (!backupCodeFile.exists()) {
-            return false
-        }
-
-        return try {
-            val restoredProjectData = ProjectMetaDataParser(backupCodeFile).projectMetaData
-            val destinationName = uniqueNameProvider.getUniqueNameInNameables(
-                restoredProjectData.name,
-                items
-            )
-            val destinationDir = File(
-                FlavoredConstants.DEFAULT_ROOT_DIRECTORY,
-                FileMetaDataExtractor.encodeSpecialCharsForFileSystem(destinationName)
-            )
-            StorageOperations.copyDir(backupProjectDir, destinationDir)
-            if (destinationName != restoredProjectData.name) {
-                XstreamSerializer.renameProject(
-                    File(destinationDir, Constants.CODE_XML_FILE_NAME),
-                    destinationName
-                )
-            }
-            projectManager.addNewDownloadedProject(destinationName)
-            deleteDeletedProjectUndoDirectory()
-            true
-        } catch (e: IOException) {
-            Log.e(TAG, "Cannot restore deleted project.", e)
-            false
-        }
-    }
-
-    private fun copyProjectForUndoOption(projectData: ProjectData): Boolean {
-        return try {
-            clearDeletedProjectUndo()
-            if (!deletedProjectUndoDirectory.mkdirs() && !deletedProjectUndoDirectory.isDirectory) {
-                return false
-            }
-            StorageOperations.copyDir(projectData.directory, deletedProjectBackupDirectory)
-            true
-        } catch (e: IOException) {
-            Log.e(TAG, "Cannot copy project ${projectData.name} for undo.", e)
-            clearDeletedProjectUndo()
-            false
         }
     }
 
     fun clearDeletedProjectUndo() {
-        deleteDeletedProjectUndoDirectory()
+        projectDeletionUndo.clear()
         showUndo(false)
     }
 
-    private fun deleteDeletedProjectUndoDirectory() {
-        try {
-            if (deletedProjectUndoDirectory.exists()) {
-                StorageOperations.deleteDir(deletedProjectUndoDirectory)
-            }
-        } catch (e: IOException) {
-            Log.e(TAG, "Cannot clear deleted project undo.", e)
-        }
-    }
-
-    private fun hasDeletedProjectUndo(): Boolean =
-        File(deletedProjectBackupDirectory, Constants.CODE_XML_FILE_NAME).exists()
-
-    private val deletedProjectUndoDirectory: File
-        get() = File(FlavoredConstants.DEFAULT_ROOT_DIRECTORY, PROJECT_DELETION_UNDO_DIRECTORY)
-
-    private val deletedProjectBackupDirectory: File
-        get() = File(deletedProjectUndoDirectory, PROJECT_DELETION_BACKUP_DIRECTORY)
+    private fun hasDeletedProjectUndo(): Boolean = projectDeletionUndo.hasBackups()
 
     fun checkForEmptyList() {
         if (adapter.items.isEmpty()) {
@@ -554,8 +498,16 @@ class ProjectListFragment(
             }
             setShowProgressBar(true)
             if (projectManager.initializeDefaultProject()) {
-                setAdapterItems(adapter.projectsSorted)
-                setShowProgressBar(false)
+                // The default project was only written to disk, so reload the list to show it.
+                getLocalProjectListAsync(object : LoadProjectsListener {
+                    override fun onProjectsLoaded() {
+                        if (!isAdded) {
+                            return
+                        }
+                        setAdapterItems(adapter.projectsSorted)
+                        setShowProgressBar(false)
+                    }
+                })
             } else {
                 ToastUtil.showError(requireContext(), R.string.wtf_error)
                 requireActivity().finish()
@@ -751,8 +703,6 @@ class ProjectListFragment(
         val TAG: String = ProjectListFragment::class.java.simpleName
         private const val PERMISSIONS_REQUEST_IMPORT_FROM_EXTERNAL_STORAGE = 801
         private const val REQUEST_IMPORT_PROJECT = 7
-        private const val PROJECT_DELETION_UNDO_DIRECTORY = ".projectDeletionUndo"
-        private const val PROJECT_DELETION_BACKUP_DIRECTORY = "project"
 
         @JvmStatic
         fun getLocalProjectList(items: MutableList<ProjectData>) {

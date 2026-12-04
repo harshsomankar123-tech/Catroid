@@ -227,6 +227,48 @@ class DeleteProjectTest {
     @Category(AppUi::class, Smoke::class)
     @Test
     @Throws(InterruptedException::class)
+    fun undoRestoresAllProjectsOfMultiDeleteTest() {
+        val secondProject = "secondProject"
+        val thirdProject = "thirdProject"
+        createProject(secondProject)
+        createProject(thirdProject)
+        baseActivityTestRule.launchActivity(null)
+
+        Espresso.openActionBarOverflowOrOptionsMenu(
+            InstrumentationRegistry.getInstrumentation().targetContext
+        )
+        Espresso.onView(ViewMatchers.withText(R.string.delete)).perform(ViewActions.click())
+
+        Espresso.onView(ViewMatchers.withText(projectToDelete)).perform(ViewActions.click())
+        Espresso.onView(ViewMatchers.withText(secondProject)).perform(ViewActions.click())
+
+        Espresso.onView(ViewMatchers.withId(R.id.confirm)).perform(ViewActions.click())
+        Espresso.onView(
+            Matchers.allOf(
+                ViewMatchers.withId(android.R.id.button1), ViewMatchers.withText(
+                    R.string.delete
+                )
+            )
+        ).perform(ViewActions.click())
+
+        Espresso.onView(ViewMatchers.withText(projectToDelete)).check(ViewAssertions.doesNotExist())
+        Espresso.onView(ViewMatchers.withText(secondProject)).check(ViewAssertions.doesNotExist())
+
+        Espresso.onView(ViewMatchers.withId(R.id.menu_undo)).perform(ViewActions.click())
+        Thread.sleep(1000)
+
+        Espresso.onView(ViewMatchers.withText(projectToDelete))
+            .check(ViewAssertions.matches(ViewMatchers.isDisplayed()))
+        Espresso.onView(ViewMatchers.withText(secondProject))
+            .check(ViewAssertions.matches(ViewMatchers.isDisplayed()))
+        Espresso.onView(ViewMatchers.withText(thirdProject))
+            .check(ViewAssertions.matches(ViewMatchers.isDisplayed()))
+        Espresso.onView(ViewMatchers.withId(R.id.menu_undo)).check(ViewAssertions.doesNotExist())
+    }
+
+    @Category(AppUi::class, Smoke::class)
+    @Test
+    @Throws(InterruptedException::class)
     fun undoOptionNotVisibleAfterActivityChangeTest() {
         val secondProject = "secondProject"
         createProject(secondProject)
@@ -237,7 +279,7 @@ class DeleteProjectTest {
         )
         Espresso.onView(ViewMatchers.withText(R.string.delete)).perform(ViewActions.click())
 
-        RecyclerViewInteractionWrapper.onRecyclerView().atPosition(1).performCheckItemClick()
+        Espresso.onView(ViewMatchers.withText(projectToDelete)).perform(ViewActions.click())
 
         Espresso.onView(ViewMatchers.withId(R.id.confirm)).perform(ViewActions.click())
         Espresso.onView(

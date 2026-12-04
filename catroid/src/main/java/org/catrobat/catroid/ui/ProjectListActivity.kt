@@ -29,6 +29,7 @@ import androidx.fragment.app.Fragment
 import org.catrobat.catroid.BuildConfig
 import org.catrobat.catroid.R
 import org.catrobat.catroid.databinding.ActivityRecyclerBinding
+import org.catrobat.catroid.io.ProjectDeletionUndo
 import org.catrobat.catroid.ui.dialogs.NewProjectDialogFragment
 import org.catrobat.catroid.ui.recyclerview.fragment.ProjectListFragment
 
@@ -37,11 +38,11 @@ class ProjectListActivity : BaseCastActivity() {
     private var isUndoMenuItemVisible = false
 
     public override fun onCreate(savedInstanceState: Bundle?) {
-        if (savedInstanceState != null) {
-            savedInstanceStateExpected = true
-        }
         super.onCreate(savedInstanceState)
-        isUndoMenuItemVisible = savedInstanceState?.getBoolean(BUNDLE_IS_UNDO_MENU_ITEM_VISIBLE, false) ?: false
+        if (savedInstanceState == null) {
+            // Backups from an earlier session (e.g. the app was killed) must not be offered for undo.
+            ProjectDeletionUndo().clear()
+        }
         binding = ActivityRecyclerBinding.inflate(layoutInflater)
         setContentView(binding.root)
         setSupportActionBar(binding.toolbar.toolbar)
@@ -87,16 +88,11 @@ class ProjectListActivity : BaseCastActivity() {
     }
 
     fun showUndo(visible: Boolean) {
-        isUndoMenuItemVisible = visible
-        if (::binding.isInitialized) {
-            val menuItem = binding.toolbar.toolbar.menu.findItem(R.id.menu_undo)
-            menuItem?.isVisible = visible
-
-            binding.toolbar.toolbar.invalidate()
-            binding.toolbar.toolbar.requestLayout()
-        } else {
-            invalidateOptionsMenu()
+        if (isUndoMenuItemVisible == visible) {
+            return
         }
+        isUndoMenuItemVisible = visible
+        invalidateOptionsMenu()
     }
 
     override fun onBackPressed() {
@@ -109,11 +105,6 @@ class ProjectListActivity : BaseCastActivity() {
         }
     }
 
-    override fun onSaveInstanceState(outState: Bundle) {
-        super.onSaveInstanceState(outState)
-        outState.putBoolean(BUNDLE_IS_UNDO_MENU_ITEM_VISIBLE, isUndoMenuItemVisible)
-    }
-
     @Suppress("UNUSED_PARAMETER")
     fun handleAddButton(view: View?) {
         val dialog = NewProjectDialogFragment()
@@ -123,6 +114,5 @@ class ProjectListActivity : BaseCastActivity() {
     companion object {
         const val IMPORT_LOCAL_INTENT: String = "merge"
         val TAG: String = ProjectListActivity::class.java.simpleName
-        private const val BUNDLE_IS_UNDO_MENU_ITEM_VISIBLE = "isUndoMenuItemVisible"
     }
 }

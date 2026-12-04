@@ -69,6 +69,7 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 
+import androidx.annotation.Nullable;
 import androidx.annotation.VisibleForTesting;
 
 import static org.catrobat.catroid.common.Constants.CURRENT_CATROBAT_LANGUAGE_VERSION;
@@ -676,6 +677,19 @@ public final class ProjectManager {
 
 	public void deleteDownloadedProjectInformation(String projectName) {
 		downloadedProjects.remove(projectName);
+	}
+
+	@Nullable
+	public Boolean getDownloadedProjectFlag(String projectName) {
+		return downloadedProjects.get(projectName);
+	}
+
+	public void restoreDownloadedProjectInformation(String projectName, @Nullable Boolean flag) {
+		if (flag == null) {
+			return;
+		}
+		downloadedProjects.put(projectName, flag);
+		saveDownloadedProjects();
 	}
 
 	public void changedProject(String projectName) {
